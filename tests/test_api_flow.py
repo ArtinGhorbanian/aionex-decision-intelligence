@@ -288,3 +288,15 @@ def test_global_budget_cap_survives_cookie_rotation(app_module, monkeypatch):
 
     assert statuses == [200, 429]
     assert calls == 1
+
+
+def test_goal_patch_rejects_invalid_check_in_and_stores_iso_date(client):
+    created = client.post(
+        "/api/goals", json={"title": "Track leads", "target": "Find three leads"}
+    ).json()["data"]
+    url = f"/api/goals/{created['id']}"
+    assert client.patch(url, json={"next_check_in": "not-a-date"}).status_code == 422
+    assert client.patch(url, json={"next_check_in": "2026-02-30"}).status_code == 422
+    updated = client.patch(url, json={"next_check_in": "2027-01-02"})
+    assert updated.status_code == 200
+    assert updated.json()["data"]["next_check_in"] == "2027-01-02"
