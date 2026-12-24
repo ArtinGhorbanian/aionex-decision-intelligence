@@ -831,10 +831,19 @@ async def resolve_due_predictions() -> dict:
     درخواست شبکه خارج از تراکنش انجام می‌شود؛ ذخیره فقط رکوردهای pending را تغییر می‌دهد.
     """
     now = datetime.now(timezone.utc)
-    resolvable_metrics = {"eur_usd"} | CG_METRIC_KEYS if PREDICTION_NETWORK_ENABLED else None
-    due = await asyncio.to_thread(
-        store.list_predictions, None, 1000, _utc_stamp(), resolvable_metrics
-    )
+    due_before = _utc_stamp()
+    if PREDICTION_NETWORK_ENABLED:
+        metrics = await asyncio.to_thread(
+            store.list_due_prediction_metrics, due_before, {"eur_usd"} | CG_METRIC_KEYS
+        )
+        currents = await fetch_current_metric_values(metrics) if metrics else {}
+        priced_metrics = {
+            key for key, value in currents.items()
+            if value is not None and math.isfinite(value)
+        }
+        due = await asyncio.to_thread(store.list_predictions, None, 1000, due_before, priced_metrics)
+    else:
+        due = await asyncio.to_thread(store.list_predictions, None, 1000, due_before)
     if not due:
         return {
             "resolved": 0,
@@ -848,8 +857,6 @@ async def resolve_due_predictions() -> dict:
             "network_enabled": False,
             "reason": "offline" if OFFLINE_MODE else "network_not_enabled",
         }
-    metric_keys = {p.get("metric") for p in due if p.get("metric")}
-    currents = await fetch_current_metric_values(metric_keys)
     resolved = 0
     for target in due:
         result = _resolve_one(target, currents.get(target.get("metric")))

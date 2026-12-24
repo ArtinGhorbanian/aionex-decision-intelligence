@@ -975,6 +975,21 @@ def append_predictions(
             )
 
 
+def list_due_prediction_metrics(due_before: str, metrics: set[str]) -> set[str]:
+    if not metrics:
+        return set()
+    keys = sorted(metrics)
+    placeholders = ",".join("?" for _ in keys)
+    with connection() as db:
+        rows = db.execute(
+            f"""SELECT DISTINCT metric FROM predictions
+                WHERE status='pending' AND resolve_at IS NOT NULL
+                AND resolve_at<=? AND metric IN ({placeholders})""",
+            (due_before, *keys),
+        ).fetchall()
+    return {row["metric"] for row in rows}
+
+
 def list_predictions(
     client_id: str | None = None,
     limit: int = 100,

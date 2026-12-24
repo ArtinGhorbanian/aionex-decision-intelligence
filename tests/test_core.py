@@ -116,3 +116,33 @@ async def test_prediction_sweep_skips_metrics_without_a_resolver(app_module, mon
     result = await app_module.resolve_due_predictions()
     assert result["resolved"] == result["checked"] == 1
     assert store.list_predictions(owner, 1, metrics={"btc"})[0]["status"] == "correct"
+
+
+@pytest.mark.asyncio
+async def test_prediction_sweep_skips_unpriced_backlog(app_module, monkeypatch):
+    store = app_module.store
+    store.init_db()
+    owner = "d" * 32
+    store.append_predictions(
+        [{
+            "id": f"unpriced-{i}", "metric": "btc", "status": "pending",
+            "direction": "up", "baseline_value": 100,
+            "resolve_at": "2020-01-01T00:00:00Z",
+        } for i in range(1000)] + [{
+            "id": "priced", "metric": "eur_usd", "status": "pending",
+            "direction": "up", "baseline_value": 1,
+            "resolve_at": "2020-01-02T00:00:00Z",
+        }],
+        owner,
+    )
+    monkeypatch.setattr(app_module, "PREDICTION_NETWORK_ENABLED", True)
+
+    async def current_values(metrics):
+        assert metrics == {"btc", "eur_usd"}
+        return {"btc": None, "eur_usd": 1.1}
+
+    monkeypatch.setattr(app_module, "fetch_current_metric_values", current_values)
+    result = await app_module.resolve_due_predictions()
+    assert result["resolved"] == result["checked"] == 1
+    assert store.list_predictions(owner, 1, metrics={"eur_usd"})[0]["status"] == "correct"
+    assert store.list_predictions(owner, 1, metrics={"btc"})[0]["status"] == "pending"
