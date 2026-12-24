@@ -722,24 +722,30 @@ def update_goal(
     status: str | None = None,
     next_check_in: str | None = None,
 ) -> dict[str, Any] | None:
-    current = get_goal(goal_id, client_id)
-    if not current:
-        return None
-    new_progress = current["progress"] if progress is None else max(0, min(100, int(progress)))
-    new_status = status or current["status"]
-    if new_progress == 100 and status is None:
-        new_status = "completed"
-    allowed = {"active", "paused", "completed", "archived"}
-    if new_status not in allowed:
-        raise ValueError("Invalid goal status")
-    check_in = current["next_check_in"] if next_check_in is None else next_check_in
     with _WRITE_LOCK, connection() as db:
+        db.execute("BEGIN IMMEDIATE")
+        row = db.execute(
+            "SELECT * FROM goals WHERE id=? AND client_id=?", (goal_id, client_id)
+        ).fetchone()
+        if row is None:
+            return None
+        new_progress = row["progress"] if progress is None else max(0, min(100, int(progress)))
+        new_status = status or row["status"]
+        if new_progress == 100 and status is None:
+            new_status = "completed"
+        allowed = {"active", "paused", "completed", "archived"}
+        if new_status not in allowed:
+            raise ValueError("Invalid goal status")
+        check_in = row["next_check_in"] if next_check_in is None else next_check_in
         db.execute(
             """UPDATE goals SET progress=?, status=?, next_check_in=?, updated_at=?
                WHERE id=? AND client_id=?""",
             (new_progress, new_status, check_in, utc_now(), goal_id, client_id),
         )
-    return get_goal(goal_id, client_id)
+        updated = db.execute(
+            "SELECT * FROM goals WHERE id=? AND client_id=?", (goal_id, client_id)
+        ).fetchone()
+        return _goal_row(updated)
 
 
 def get_deep_dive(cache_key: str) -> dict[str, Any] | None:
@@ -969,10 +975,26 @@ def append_predictions(
             )
 
 
+def list_due_prediction_metrics(due_before: str, metrics: set[str]) -> set[str]:
+    if not metrics:
+        return set()
+    keys = sorted(metrics)
+    placeholders = ",".join("?" for _ in keys)
+    with connection() as db:
+        rows = db.execute(
+            f"""SELECT DISTINCT metric FROM predictions
+                WHERE status='pending' AND resolve_at IS NOT NULL
+                AND resolve_at<=? AND metric IN ({placeholders})""",
+            (due_before, *keys),
+        ).fetchall()
+    return {row["metric"] for row in rows}
+
+
 def list_predictions(
     client_id: str | None = None,
     limit: int = 100,
     pending_due_before: str | None = None,
+    metrics: set[str] | None = None,
 ) -> list[dict[str, Any]]:
     limit = max(1, min(int(limit), 1000))
     clauses: list[str] = []
@@ -983,11 +1005,17 @@ def list_predictions(
     if pending_due_before:
         clauses.extend(["status='pending'", "resolve_at IS NOT NULL", "resolve_at<=?"])
         params.append(pending_due_before)
+    if metrics is not None:
+        if not metrics:
+            return []
+        clauses.append(f"metric IN ({','.join('?' for _ in metrics)})")
+        params.extend(sorted(metrics))
     where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
     params.append(limit)
+    order_by = "resolve_at ASC, created_at ASC" if pending_due_before else "created_at DESC"
     with connection() as db:
         rows = db.execute(
-            f"SELECT payload_json FROM predictions{where} ORDER BY created_at DESC LIMIT ?",
+            f"SELECT payload_json FROM predictions{where} ORDER BY {order_by} LIMIT ?",
             tuple(params),
         ).fetchall()
     return [_loads(row["payload_json"], {}) for row in rows]
@@ -1001,7 +1029,7 @@ def update_prediction(prediction: dict[str, Any]) -> bool:
         cur = db.execute(
             """UPDATE predictions
                SET metric=?, status=?, resolve_at=?, payload_json=?, updated_at=?
-               WHERE id=?""",
+               WHERE id=? AND client_id=? AND status='pending'""",
             (
                 str(prediction.get("metric") or "unknown")[:40],
                 str(prediction.get("status") or "pending")[:24],
@@ -1009,6 +1037,7 @@ def update_prediction(prediction: dict[str, Any]) -> bool:
                 _dumps(prediction),
                 utc_now(),
                 prediction_id,
+                prediction.get("client_id"),
             ),
         )
     return cur.rowcount == 1

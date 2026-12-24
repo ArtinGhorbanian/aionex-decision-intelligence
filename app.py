@@ -13,6 +13,7 @@ import os
 import uuid
 import hashlib
 import hmac
+import math
 import secrets
 import re
 from pathlib import Path
@@ -430,7 +431,7 @@ class ManualGoalRequest(EnglishProductRequest):
 class GoalUpdateRequest(StrictModel):
     progress: int | None = Field(default=None, ge=0, le=100)
     status: Literal["active", "paused", "completed", "archived"] | None = None
-    next_check_in: str | None = Field(default=None, max_length=40)
+    next_check_in: date | None = None
 
 
 class MemoryConfirmationRequest(StrictModel):
@@ -798,9 +799,11 @@ def _resolve_one(pred, current_value):
         cur = float(current_value)
     except (TypeError, ValueError):
         return None
-    if base == 0:
+    if not math.isfinite(base) or not math.isfinite(cur) or base == 0:
         return None
     move_pct = (cur - base) / base * 100.0
+    if not math.isfinite(move_pct):
+        return None
     direction = pred.get("direction")
     # A single universal epsilon made a 0.06% BTC move and a 0.06% FX move
     # equally meaningful.  Use conservative, metric-aware noise bands instead.
@@ -824,11 +827,23 @@ def _resolve_one(pred, current_value):
 
 async def resolve_due_predictions() -> dict:
     """
-    همهٔ پیش‌بینی‌های سررسید‌شدهٔ pending را با دادهٔ واقعیِ فعلی حل می‌کند.
-    شبکه را بیرونِ قفل می‌زند و پیش از نوشتن، فایل را دوباره می‌خواند تا با append همزمان تداخل نکند.
+    پیش‌بینی‌های سررسید‌شده با منبعِ قابل‌حل را با دادهٔ فعلی می‌سنجد.
+    درخواست شبکه خارج از تراکنش انجام می‌شود؛ ذخیره فقط رکوردهای pending را تغییر می‌دهد.
     """
     now = datetime.now(timezone.utc)
-    due = await asyncio.to_thread(store.list_predictions, None, 1000, _utc_stamp())
+    due_before = _utc_stamp()
+    if PREDICTION_NETWORK_ENABLED:
+        metrics = await asyncio.to_thread(
+            store.list_due_prediction_metrics, due_before, {"eur_usd"} | CG_METRIC_KEYS
+        )
+        currents = await fetch_current_metric_values(metrics) if metrics else {}
+        priced_metrics = {
+            key for key, value in currents.items()
+            if value is not None and math.isfinite(value)
+        }
+        due = await asyncio.to_thread(store.list_predictions, None, 1000, due_before, priced_metrics)
+    else:
+        due = await asyncio.to_thread(store.list_predictions, None, 1000, due_before)
     if not due:
         return {
             "resolved": 0,
@@ -842,8 +857,6 @@ async def resolve_due_predictions() -> dict:
             "network_enabled": False,
             "reason": "offline" if OFFLINE_MODE else "network_not_enabled",
         }
-    metric_keys = {p.get("metric") for p in due if p.get("metric")}
-    currents = await fetch_current_metric_values(metric_keys)
     resolved = 0
     for target in due:
         result = _resolve_one(target, currents.get(target.get("metric")))
@@ -2249,7 +2262,7 @@ async def patch_goal(goal_id: str, payload: GoalUpdateRequest, request: Request)
         _client_id(request),
         payload.progress,
         payload.status,
-        payload.next_check_in,
+        payload.next_check_in.isoformat() if payload.next_check_in else None,
     )
     if not goal:
         raise HTTPException(status_code=404, detail="هدف پیدا نشد.")
