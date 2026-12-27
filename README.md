@@ -8,6 +8,8 @@ AIONEX turns a bounded decision question into a structured, reviewable action pl
 
 There is no public service, production support commitment, security certification, outcome guarantee, or implied affiliation with any data or AI provider.
 
+[Compare two launch options in the AIONEX walkthrough](https://aionex-ai.com/en/projects/decision/). Try the same question twice, first prioritizing speed and then risk. Compare which assumptions change. The browser exercise is separate from this local build.
+
 ## What the current build does
 
 | Capability | Current behavior | Important boundary |
