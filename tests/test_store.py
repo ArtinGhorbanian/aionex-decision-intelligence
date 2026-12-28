@@ -193,3 +193,70 @@ def test_empty_authorized_legacy_claim_does_not_block_later_claim(store_module):
         ).fetchone()["value"]
     assert analysis_owner == authorized_client
     assert claimed_by == authorized_client
+
+
+def test_due_predictions_process_oldest_deadlines_first(store_module):
+    store = store_module
+    client_id = "a" * 32
+    store.ensure_client(client_id)
+    start = datetime(2020, 1, 1, tzinfo=timezone.utc)
+    with store.connection() as db:
+        db.executemany(
+            """INSERT INTO predictions
+               (id, client_id, analysis_id, metric, status, resolve_at,
+                payload_json, created_at, updated_at)
+               VALUES (?, ?, NULL, 'btc', 'pending', ?, ?, ?, ?)""",
+            [
+                (
+                    f"prediction-{i}", client_id,
+                    (start + timedelta(seconds=i)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    store._dumps({"id": f"prediction-{i}"}),
+                    (start + timedelta(seconds=i)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    store.utc_now(),
+                )
+                for i in range(1001)
+            ],
+        )
+    due = store.list_predictions(None, 1000, "2021-01-01T00:00:00Z")
+    assert len(due) == 1000
+    assert due[0]["id"] == "prediction-0"
+    assert due[-1]["id"] == "prediction-999"
+    assert "prediction-1000" not in {item["id"] for item in due}
+    with store.connection() as db:
+        db.execute("UPDATE predictions SET metric='us10y' WHERE id!='prediction-1000'")
+    resolvable = store.list_predictions(None, 1000, "2021-01-01T00:00:00Z", {"btc"})
+    assert [item["id"] for item in resolvable] == ["prediction-1000"]
+    assert store.list_predictions(None, 1000, "2021-01-01T00:00:00Z", set()) == []
+
+
+def test_goal_updates_preserve_fields_from_intervening_writes(store_module, monkeypatch):
+    store = store_module
+    client_id = "b" * 32
+    goal = store.create_goal(client_id, None, "B2C", "Track goal", {"next_check_in": "2026-01-01"})
+    original = store.get_goal(goal["id"], client_id)
+    monkeypatch.setattr(store, "get_goal", lambda *_args: original)
+
+    store.update_goal(goal["id"], client_id, progress=75)
+    store.update_goal(goal["id"], client_id, next_check_in="2026-02-01")
+
+    with store.connection() as db:
+        row = db.execute("SELECT progress, next_check_in FROM goals WHERE id=?", (goal["id"],)).fetchone()
+    assert (row["progress"], row["next_check_in"]) == (75, "2026-02-01")
+
+
+def test_prediction_resolution_cannot_overwrite_a_completed_result(store_module):
+    store = store_module
+    owner = "c" * 32
+    store.append_predictions(
+        [{"id": "pred-1", "metric": "btc", "status": "pending", "resolve_at": "2020-01-01T00:00:00Z"}],
+        owner,
+    )
+    pending = store.list_predictions(owner)[0]
+    unauthorized = {**pending, "client_id": "d" * 32, "status": "incorrect"}
+    assert store.update_prediction(unauthorized) is False
+
+    first = {**pending, "status": "correct", "resolved_value": 110}
+    stale = {**pending, "status": "incorrect", "resolved_value": 90}
+    assert store.update_prediction(first) is True
+    assert store.update_prediction(stale) is False
+    assert store.list_predictions(owner)[0]["status"] == "correct"
